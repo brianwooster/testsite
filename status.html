@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>System Status — OpenClaw</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['ui-monospace', 'SFMono-Regular', 'monospace']
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    @keyframes pulse-subtle {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.6; }
+    }
+    .skeleton-pulse {
+      animation: pulse-subtle 1.5s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 font-sans text-slate-900 antialiased">
+  <div id="app"></div>
+
+  <script>
+    // ============================================
+    // DATA MODEL & MOCK DATA
+    // ============================================
+    const MOCK_DATA = {
+      overall: {
+        status: "operational", // operational | degraded | partial_outage | major_outage
+        updatedAtISO: new Date().toISOString()
+      },
+      services: [
+        { id: "api", name: "API Endpoint", status: "operational", latencyMs: 45, uptime90d: 99.98, description: "REST & GraphQL interfaces" },
+        { id: "web", name: "Web Interface", status: "operational", latencyMs: 120, uptime90d: 99.95, description: "Dashboard and control panel" },
+        { id: "memory", name: "Memory System", status: "degraded", latencyMs: 2450, uptime90d: 99.87, description: "Long-term context storage" },
+        { id: "tasks", name: "Scheduled Tasks", status: "operational", latencyMs: 89, uptime90d: 99.99, description: "Background job processor" }
+      ],
+      incidents: [
+        {
+          id: "inc-003",
+          title: "Elevated latency on Memory System",
+          status: "monitoring",
+          impact: "degraded",
+          startedAtISO: "2026-02-03T08:30:00Z",
+          resolvedAtISO: null,
+          updates: [
+            { atISO: "2026-02-03T09:15:00Z", text: "We have identified the root cause and are implementing a fix." },
+            { atISO: "2026-02-03T08:45:00Z", text: "Investigating reports of slow response times from the Memory System." },
+            { atISO: "2026-02-03T08:30:00Z", text: "We are investigating elevated latency affecting the Memory System." }
+          ]
+        },
+        {
+          id: "inc-002",
+          title: "API Endpoint intermittent errors",
+          status: "resolved",
+          impact: "partial_outage",
+          startedAtISO: "2026-02-01T14:00:00Z",
+          resolvedAtISO: "2026-02-01T15:30:00Z",
+          updates: [
+            { atISO: "2026-02-01T15:30:00Z", text: "This incident has been resolved. All systems are now operating normally." },
+            { atISO: "2026-02-01T15:00:00Z", text: "A fix has been deployed and we are monitoring the results." },
+            { atISO: "2026-02-01T14:30:00Z", text: "We have identified a configuration issue causing intermittent 500 errors." },
+            { atISO: "2026-02-01T14:00:00Z", text: "Investigating reports of intermittent errors on API requests." }
+          ]
+        },
+        {
+          id: "inc-001",
+          title: "Scheduled maintenance completed",
+          status: "resolved",
+          impact: "degraded",
+          startedAtISO: "2026-01-28T02:00:00Z",
+          resolvedAtISO: "2026-01-28T04:00:00Z",
+          updates: [
+            { atISO: "2026-01-28T04:00:00Z", text: "Maintenance completed successfully. All systems operational." },
+            { atISO: "2026-01-28T02:00:00Z", text: "Beginning scheduled maintenance window." }
+          ]
+        }
+      ],
+      uptime90d: generateUptimeData()
+    };
+
+    function generateUptimeData() {
+      const data = [];
+      for (let i = 89; i >= 0; i--) {
+        const date = new Date();
+        date.setDate(date.getDate() - i);
+        const rand = Math.random();
+        let status = "operational";
+        if (rand > 0.97) status = "partial_outage";
+        else if (rand > 0.92) status = "degraded";
+        data.push({ date: date.toISOString().split('T')[0], status });
+      }
+      return data;
+    }
+
+    // ============================================
+    // STATE MANAGEMENT
+    // ============================================
+    const State = {
+      data: null,
+      loading: true,
+      error: null,
+      offline: !navigator.onLine,
+      autoRefresh: true,
+      refreshInterval: 60,
+      expandedIncidents: new Set(),
+      cachedData: null
+    };
+
+    // ============================================
+    // UTILITY FUNCTIONS
+    // ============================================
+    function formatTime(isoString) {
+      const date = new Date(isoString);
+      return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+
+    function formatDate(isoString) {
+      const date = new Date(isoString);
+      return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    }
+
+    function formatDateTime(isoString) {
+      const date = new Date(isoString);
+      return date.toLocaleString('en-US', {
+        month: 'short', day: 'numeric',
+        hour: '2-digit', minute: '2-digit', hour12: false
+      });
+    }
+
+    function getRelativeTime(isoString) {
+      const now = new Date();
+      const date = new Date(isoString);
+      const diffMs = now - date;
+      const diffMins = Math.floor(diffMs / 60000);
+      if (diffMins < 1) return 'Just now';
+      if (diffMins < 60) return `${diffMins}m ago`;
+      const diffHours = Math.floor(diffMins / 60);
+      if (diffHours < 24) return `${diffHours}h ago`;
+      const diffDays = Math.floor(diffHours / 24);
+      return `${diffDays}d ago`;
+    }
+
+    function getStatusLabel(status) {
+      const labels = {
+        operational: 'Operational',
+        degraded: 'Degraded',
+        partial_outage: 'Partial Outage',
+        major_outage: 'Major Outage'
+      };
+      return labels[status] || status;
+    }
+
+    function getIncidentStatusLabel(status) {
+      const labels = {
+        investigating: 'Investigating',
+        identified: 'Identified',
+        monitoring: 'Monitoring',
+        resolved: 'Resolved'
+      };
+      return labels[status] || status;
+    }
+
+    // ============================================
+    // ICONS (SVG)
+    // ============================================
+    const Icons = {
+      check: `<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>`,
+      alert: `<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>`,
+      warning: `<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>`,
+      offline: `<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 5.636a9 9 0 010 12.728m0 0l-2.829-2.829m2.829 2.829L21 21M15.536 8.464a5 5 0 010 7.072m0 0l-2.829-2.829m-4.243 2.829a4.978 4.978 0 01-1.414-2.83m-1.414 5.658a9 9 0 01-2.167-9.238m7.824 2.167a1 1 0 111.414 1.414m-1.414-1.414L3 3"></path></svg>`,
+      refresh: `<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>`,
+      chevronDown: `<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>`,
+      chevronUp: `<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7"></path></svg>`,
+      mail: `<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>`
+    };
+
+    // ============================================
+    // COMPONENTS
+    // ============================================
+
+    function renderSkeleton() {
+      return `
+        <div class="space-y-16">
+          <!-- Status Banner Skeleton -->
+          <div class="bg-white border border-slate-200 rounded-lg shadow-sm p-8">
+            <div class="flex items-center gap-4">
+              <div class="w-12 h-12 bg-slate-200 rounded-lg skeleton-pulse"></div>
+              <div class="space-y-2">
+                <div class="w-48 h-6 bg-slate-200 rounded-lg skeleton-pulse"></div>
+                <div class="w-32 h-4 bg-slate-200 rounded-lg skeleton-pulse"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Services Skeleton -->
+          <div class="space-y-4">
+            <div class="w-32 h-6 bg-slate-200 rounded-lg skeleton-pulse"></div>
+            <div class="bg-white border border-slate-200 rounded-lg shadow-sm divide-y divide-slate-200">
+              ${[1,2,3,4].map(() => `
+                <div class="p-4 flex items-center justify-between">
+                  <div class="space-y-2">
+                    <div class="w-32 h-5 bg-slate-200 rounded-lg skeleton-pulse"></div>
+                    <div class="w-48 h-4 bg-slate-200 rounded-lg skeleton-pulse"></div>
+                  </div>
+                  <div class="w-24 h-5 bg-slate-200 rounded-lg skeleton-pulse"></div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderError() {
+      return `
+        <div class="bg-white border border-slate-200 rounded-lg shadow-sm p-8 text-center">
+          <div class="inline-flex items-center justify-center w-12 h-12 bg-slate-50 text-slate-500 rounded-lg mb-4">
+            ${Icons.alert}
+          </div>
+          <h2 class="text-lg font-semibold text-slate-900 mb-2">Unable to load status</h2>
+          <p class="text-slate-500 mb-6">${State.error || 'An unexpected error occurred.'}</p>
+          <button
+            onclick="fetchData()"
+            class="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors duration-200"
+          >
+            ${Icons.refresh}
+            <span>Retry</span>
+          </button>
+        </div>
+      `;
+    }
+
+    function renderEmpty() {
+      return `
+        <div class="bg-white border border-slate-200 rounded-lg shadow-sm p-8 text-center">
+          <p class="text-slate-500">Waiting for data…</p>
+        </div>
+      `;
+    }
+
+    function renderOfflineBanner() {
+      if (!State.offline) return '';
+      return `
+        <div class="bg-slate-900 text-white px-4 py-3 rounded-lg mb-6 flex items-center gap-3">
+          <span class="text-slate-200">${Icons.offline}</span>
+          <div class="flex-1">
+            <span class="font-medium">You are offline</span>
+            <span class="text-slate-400 ml-2">Showing cached data</span>
+          </div>
+          ${State.cachedData ? `<span class="text-sm text-slate-400 font-mono tabular-nums">Last updated: ${formatDateTime(State.cachedData.overall.updatedAtISO)}</span>` : ''}
+        </div>
+      `;
+    }
+
+    function renderStatusBanner(data) {
+      const { status, updatedAtISO } = data.overall;
+      const isHealthy = status === 'operational';
+      const isMajor = status === 'major_outage';
+
+      const headlines = {
+        operational: 'All Systems Operational',
+        degraded: 'Degraded Performance',
+        partial_outage: 'Partial System Outage',
+        major_outage: 'Major System Outage'
+      };
+
+      const borderClass = isMajor ? 'border-l-4 border-l-indigo-600' : '';
+      const iconBg = isHealthy ? 'bg-slate-50 text-slate-900' : 'bg-indigo-600 text-white';
+
+      return `
+        <div class="bg-white border border-slate-200 ${borderClass} rounded-lg shadow-sm p-6 md:p-8">
+          <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-6">
+            <div class="flex items-center gap-4">
+              <div class="flex items-center justify-center w-12 h-12 ${iconBg} rounded-lg">
+                ${isHealthy ? Icons.check : Icons.alert}
+              </div>
+              <div>
+                <h1 class="text-xl md:text-2xl font-semibold text-slate-900">${headlines[status]}</h1>
+                <p class="text-slate-500 text-sm mt-1">
+                  <span class="font-mono tabular-nums">${formatDateTime(updatedAtISO)}</span>
+                  <span class="mx-2">·</span>
+                  <span>${getRelativeTime(updatedAtISO)}</span>
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-4 text-sm">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  ${State.autoRefresh ? 'checked' : ''}
+                  ${State.offline ? 'disabled' : ''}
+                  onchange="toggleAutoRefresh(this.checked)"
+                  class="w-4 h-4 text-indigo-600 border-slate-200 rounded focus:ring-indigo-600 focus:ring-offset-0 disabled:opacity-50"
+                >
+                <span class="text-slate-500 ${State.offline ? 'opacity-50' : ''}">Auto-refresh</span>
+              </label>
+
+              <select
+                onchange="setRefreshInterval(this.value)"
+                ${State.offline || !State.autoRefresh ? 'disabled' : ''}
+                class="text-sm border border-slate-200 rounded-lg px-3 py-1.5 text-slate-500 bg-white focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 disabled:opacity-50"
+              >
+                <option value="30" ${State.refreshInterval === 30 ? 'selected' : ''}>30s</option>
+                <option value="60" ${State.refreshInterval === 60 ? 'selected' : ''}>1m</option>
+                <option value="300" ${State.refreshInterval === 300 ? 'selected' : ''}>5m</option>
+              </select>
+
+              <button
+                onclick="fetchData()"
+                ${State.offline ? 'disabled' : ''}
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 text-slate-500 hover:text-slate-900 border border-slate-200 rounded-lg hover:border-slate-900 transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                ${Icons.refresh}
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderServiceRow(service) {
+      const { name, status, latencyMs, uptime90d, description } = service;
+      const isHealthy = status === 'operational';
+      const isSlow = latencyMs && latencyMs > 2000;
+
+      let statusDisplay = getStatusLabel(status);
+      if (isSlow && isHealthy) statusDisplay = 'Slow';
+
+      const statusClass = isHealthy && !isSlow ? 'text-slate-500' : 'text-slate-900 font-medium';
+
+      return `
+        <div class="p-4 md:p-6 flex flex-col md:flex-row md:items-center gap-4 md:gap-6">
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-2">
+              <h3 class="font-medium text-slate-900">${name}</h3>
+              ${!isHealthy || isSlow ? `<span class="inline-flex items-center justify-center w-5 h-5 text-indigo-600">${Icons.warning}</span>` : ''}
+            </div>
+            ${description ? `<p class="text-sm text-slate-500 mt-0.5">${description}</p>` : ''}
+          </div>
+
+          <div class="flex items-center gap-6 text-sm">
+            <div class="w-28">
+              <span class="${statusClass}">${statusDisplay}</span>
+            </div>
+
+            ${latencyMs !== undefined ? `
+              <div class="w-20 text-right">
+                <span class="font-mono tabular-nums ${isSlow ? 'text-slate-900 font-medium' : 'text-slate-500'}">${latencyMs}</span>
+                <span class="text-slate-500 ml-0.5">ms</span>
+              </div>
+            ` : '<div class="w-20"></div>'}
+
+            ${uptime90d !== undefined ? `
+              <div class="w-24 text-right">
+                <span class="font-mono tabular-nums text-slate-500">${uptime90d.toFixed(2)}</span>
+                <span class="text-slate-500 ml-0.5">%</span>
+              </div>
+            ` : '<div class="w-24"></div>'}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderServicesTable(data) {
+      return `
+        <section>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-lg font-semibold text-slate-900">Services</h2>
+            <div class="hidden md:flex items-center gap-6 text-sm text-slate-500 pr-6">
+              <span class="w-28">Status</span>
+              <span class="w-20 text-right">Latency</span>
+              <span class="w-24 text-right">90d Uptime</span>
+            </div>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-lg shadow-sm divide-y divide-slate-200">
+            ${data.services.map(s => renderServiceRow(s)).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderUptimeChart(data) {
+      const uptimeData = data.uptime90d || [];
+
+      return `
+        <section>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-lg font-semibold text-slate-900">90-Day Uptime</h2>
+            <span class="text-sm text-slate-500">
+              ${uptimeData.length > 0 ? `${formatDate(uptimeData[0].date)} — ${formatDate(uptimeData[uptimeData.length - 1].date)}` : ''}
+            </span>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-lg shadow-sm p-4 md:p-6">
+            <div class="flex gap-0.5 h-8 items-end" role="img" aria-label="90-day uptime chart">
+              ${uptimeData.map((day, i) => {
+                let bgClass = 'bg-slate-200';
+                let heightClass = 'h-full';
+
+                if (day.status === 'operational') {
+                  bgClass = 'bg-slate-900';
+                } else if (day.status === 'degraded') {
+                  bgClass = 'bg-slate-500';
+                  heightClass = 'h-3/4';
+                } else if (day.status === 'partial_outage' || day.status === 'major_outage') {
+                  bgClass = 'bg-indigo-600';
+                  heightClass = 'h-1/2';
+                }
+
+                return `<div
+                  class="flex-1 ${bgClass} ${heightClass} rounded-sm transition-all duration-150 hover:opacity-80 cursor-default"
+                  title="${day.date}: ${getStatusLabel(day.status)}"
+                ></div>`;
+              }).join('')}
+            </div>
+
+            <div class="flex items-center justify-end gap-6 mt-4 text-xs text-slate-500">
+              <div class="flex items-center gap-1.5">
+                <div class="w-3 h-3 bg-slate-900 rounded-sm"></div>
+                <span>Operational</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <div class="w-3 h-3 bg-slate-500 rounded-sm"></div>
+                <span>Degraded</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <div class="w-3 h-3 bg-indigo-600 rounded-sm"></div>
+                <span>Outage</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderIncident(incident) {
+      const isExpanded = State.expandedIncidents.has(incident.id);
+      const updates = incident.updates || [];
+      const isResolved = incident.status === 'resolved';
+
+      return `
+        <div class="border-l-2 ${isResolved ? 'border-slate-200' : 'border-indigo-600'} pl-6 pb-8 last:pb-0">
+          <div class="flex items-start gap-4">
+            <div class="flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-mono tabular-nums text-sm text-slate-500">${formatDate(incident.startedAtISO)}</span>
+                <span class="inline-flex items-center px-2 py-0.5 text-xs font-medium ${isResolved ? 'bg-slate-100 text-slate-500' : 'bg-indigo-600 text-white'} rounded-lg">
+                  ${getIncidentStatusLabel(incident.status)}
+                </span>
+              </div>
+
+              <h3 class="font-medium text-slate-900 mt-2">${incident.title}</h3>
+
+              ${updates.length > 0 ? `
+                <div class="mt-4 space-y-3">
+                  ${(isExpanded ? updates : updates.slice(0, 2)).map(update => `
+                    <div class="text-sm">
+                      <span class="font-mono tabular-nums text-slate-500">${formatTime(update.atISO)}</span>
+                      <span class="text-slate-500 mx-2">—</span>
+                      <span class="text-slate-900">${update.text}</span>
+                    </div>
+                  `).join('')}
+
+                  ${updates.length > 2 ? `
+                    <button
+                      onclick="toggleIncident('${incident.id}')"
+                      class="inline-flex items-center gap-1 text-sm text-indigo-600 hover:text-indigo-700 font-medium"
+                    >
+                      ${isExpanded ? Icons.chevronUp : Icons.chevronDown}
+                      <span>${isExpanded ? 'Show less' : `Show ${updates.length - 2} more updates`}</span>
+                    </button>
+                  ` : ''}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderIncidentHistory(data) {
+      const incidents = data.incidents || [];
+
+      return `
+        <section>
+          <h2 class="text-lg font-semibold text-slate-900 mb-4">Incident History</h2>
+
+          <div class="bg-white border border-slate-200 rounded-lg shadow-sm p-6">
+            ${incidents.length > 0 ? `
+              <div class="space-y-0">
+                ${incidents.map(inc => renderIncident(inc)).join('')}
+              </div>
+            ` : `
+              <p class="text-slate-500 text-center py-4">No recent incidents</p>
+            `}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderSubscription() {
+      return `
+        <section class="border-t border-slate-200 pt-16">
+          <div class="max-w-md">
+            <h2 class="text-lg font-semibold text-slate-900 mb-2">Subscribe to Updates</h2>
+            <p class="text-slate-500 text-sm mb-4">Get notified when incidents occur or scheduled maintenance is planned.</p>
+
+            <form onsubmit="handleSubscribe(event)" class="flex gap-3">
+              <div class="flex-1 relative">
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500">${Icons.mail}</span>
+                <input
+                  type="email"
+                  placeholder="you@example.com"
+                  required
+                  class="w-full pl-10 pr-4 py-2.5 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 transition-colors duration-150"
+                >
+              </div>
+              <button
+                type="submit"
+                class="px-4 py-2.5 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors duration-150"
+              >
+                Subscribe
+              </button>
+            </form>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderHeader() {
+      return `
+        <header class="flex items-center justify-between mb-12">
+          <div class="flex items-center gap-3">
+            <div class="w-8 h-8 bg-slate-900 rounded-lg flex items-center justify-center">
+              <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path>
+              </svg>
+            </div>
+            <span class="text-lg font-semibold text-slate-900">OpenClaw Status</span>
+          </div>
+
+          <a href="https://openclaw.io" class="text-sm text-slate-500 hover:text-slate-900 transition-colors duration-150">
+            ← Back to OpenClaw
+          </a>
+        </header>
+      `;
+    }
+
+    function render() {
+      const app = document.getElementById('app');
+      const data = State.data || State.cachedData;
+
+      let content = '';
+
+      if (State.loading && !data) {
+        content = renderSkeleton();
+      } else if (State.error && !data) {
+        content = renderError();
+      } else if (!data) {
+        content = renderEmpty();
+      } else {
+        content = `
+          ${renderOfflineBanner()}
+          ${renderStatusBanner(data)}
+          <div class="space-y-16 mt-16">
+            ${renderServicesTable(data)}
+            ${renderUptimeChart(data)}
+            ${renderIncidentHistory(data)}
+            ${renderSubscription()}
+          </div>
+        `;
+      }
+
+      app.innerHTML = `
+        <div class="max-w-7xl mx-auto px-4 md:px-6 pt-20 pb-24">
+          ${renderHeader()}
+          ${content}
+        </div>
+      `;
+    }
+
+    // ============================================
+    // EVENT HANDLERS
+    // ============================================
+    function toggleAutoRefresh(enabled) {
+      State.autoRefresh = enabled;
+      setupAutoRefresh();
+      render();
+    }
+
+    function setRefreshInterval(seconds) {
+      State.refreshInterval = parseInt(seconds, 10);
+      setupAutoRefresh();
+    }
+
+    function toggleIncident(id) {
+      if (State.expandedIncidents.has(id)) {
+        State.expandedIncidents.delete(id);
+      } else {
+        State.expandedIncidents.add(id);
+      }
+      render();
+    }
+
+    function handleSubscribe(event) {
+      event.preventDefault();
+      alert('Subscription feature is a placeholder. Integration required.');
+    }
+
+    // ============================================
+    // DATA FETCHING
+    // ============================================
+    let refreshTimer = null;
+
+    async function fetchData() {
+      if (State.offline) return;
+
+      State.loading = true;
+      State.error = null;
+      render();
+
+      try {
+        // Simulate API call
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        // In production, replace with actual fetch:
+        // const response = await fetch('/api/status');
+        // const data = await response.json();
+
+        State.data = { ...MOCK_DATA, overall: { ...MOCK_DATA.overall, updatedAtISO: new Date().toISOString() } };
+        State.cachedData = State.data;
+        localStorage.setItem('statusCache', JSON.stringify(State.data));
+      } catch (err) {
+        State.error = err.message || 'Failed to fetch status data';
+      } finally {
+        State.loading = false;
+        render();
+      }
+    }
+
+    function setupAutoRefresh() {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+
+      if (State.autoRefresh && !State.offline) {
+        refreshTimer = setInterval(fetchData, State.refreshInterval * 1000);
+      }
+    }
+
+    // ============================================
+    // OFFLINE HANDLING
+    // ============================================
+    function handleOnline() {
+      State.offline = false;
+      fetchData();
+      setupAutoRefresh();
+    }
+
+    function handleOffline() {
+      State.offline = true;
+      State.autoRefresh = false;
+      setupAutoRefresh();
+      render();
+    }
+
+    // ============================================
+    // INITIALIZATION
+    // ============================================
+    function init() {
+      // Load cached data
+      const cached = localStorage.getItem('statusCache');
+      if (cached) {
+        try {
+          State.cachedData = JSON.parse(cached);
+        } catch (e) {}
+      }
+
+      // Setup event listeners
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
+
+      // Initial render and fetch
+      render();
+      fetchData();
+      setupAutoRefresh();
+    }
+
+    init();
+  </script>
+</body>
+</html>
